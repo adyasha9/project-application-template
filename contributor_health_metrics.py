@@ -97,8 +97,14 @@ def enrich_contributor_report(issues, report, *, response_target_hours=24,
         responses, assignment_dates = [], []
         commenters, external_commenters = set(), set()
         last_participation = created
+        # Only comments made while the issue is open count as responses.
+        issue_open = True
         for when, actor, event in events:
             kind = event.get('type')
+            if kind == 'closed':
+                issue_open = False
+            elif kind == 'reopened':
+                issue_open = True
             if kind == 'assigned' and (end is None or when <= end):
                 assignment_dates.append(when)
                 assignments_without_target += not bool(event.get('assignee'))
@@ -108,7 +114,8 @@ def enrich_contributor_report(issues, report, *, response_target_hours=24,
                 last_participation = when
             if end is None or when <= end:
                 observe(actor, when)
-            if kind in COMMENT_EVENTS and created and reporter and actor != reporter and (end is None or when <= end):
+            if (kind in COMMENT_EVENTS and issue_open and created and reporter
+                    and actor != reporter and (end is None or when <= end)):
                 responses.append(when)
             if not in_window(when):
                 continue

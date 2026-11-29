@@ -165,6 +165,9 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
                 if created and observed and (observed-created).total_seconds() >= stale_days*86400:
                     p['old_open_assigned'].add(issue_id)
         response_candidates = []
+        # Only comments made while the issue is open count as responses.
+        # Events are sorted by date, so closed/reopened events track the state.
+        issue_open = True
         seen_events = set()
         discussion_actors = set()
         for event in issue.get('events', []):
@@ -189,13 +192,19 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
             if created and dt < created:
                 quality['events_before_creation_excluded'] += 1
                 continue
+            # Track state before the actor/bot filters: a bot can close an issue too.
+            if kind == 'closed':
+                issue_open = False
+            elif kind == 'reopened':
+                issue_open = True
             if actor is None:
                 quality['participation_events_missing_actor'] += 1
                 continue
             if not accepted(actor):
                 quality['bot_participation_events_excluded'] += 1
                 continue
-            if kind in COMMENT_EVENTS and created and reporter and actor != reporter and (end is None or dt <= end):
+            if (kind in COMMENT_EVENTS and issue_open and created and reporter
+                    and actor != reporter and (end is None or dt <= end)):
                 response_candidates.append((dt, actor))
             if not window(dt):
                 continue
