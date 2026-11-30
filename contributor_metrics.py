@@ -13,33 +13,12 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import datetime
-import json
-import math
-from statistics import median
-from typing import Any
-from urllib.parse import urlsplit
 
 from analytics import timestamp
-
-TRIAGE_EVENTS = frozenset({'labeled', 'unlabeled', 'assigned', 'unassigned',
-                          'closed', 'reopened', 'milestoned', 'demilestoned',
-                          'renamed', 'marked_as_duplicate', 'transferred'})
-COMMENT_EVENTS = frozenset({'commented', 'comment'})
-DEFAULT_BOTS = frozenset({'dependabot', 'github-actions'})
-
-
-def _user(value: Any) -> str | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    name = value.strip().casefold()
-    return None if name == 'unknown' else name
-
-
-def _distribution(values: list[float]) -> dict:
-    ordered = sorted(values)
-    return {'samples': len(values),
-            'median_hours': round(median(values), 2) if values else None,
-            'p90_hours': round(ordered[math.ceil(.9 * len(ordered)) - 1], 2) if values else None}
+from contributor_common import (  # noqa: F401  (constants re-exported for callers)
+    COMMENT_EVENTS, DEFAULT_BOTS, PARTICIPATION_EVENTS, TRIAGE_EVENTS,
+    bot_set, distribution, is_eligible, issue_identity, login, unique_events,
+)
 
 
 def _date(value: str | None, name: str) -> datetime | None:
@@ -83,7 +62,7 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
     if observed and end and end > observed:
         raise ValueError('until must not be after the snapshot reference')
 
-    bots = DEFAULT_BOTS | frozenset(x.casefold() for x in bot_accounts)
+    bots = bot_set(bot_accounts)
     quality = Counter({key: 0 for key in ('duplicate_issues_skipped', 'issues_missing_creation_date',
         'issues_without_confirmed_timeline', 'issues_missing_reporter', 'duplicate_events_skipped',
         'events_without_ids', 'nonparticipation_events_excluded', 'participation_events_missing_date',
@@ -98,9 +77,7 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
     seen_issues: set[str] = set()
 
     def accepted(name):
-        if not name:
-            return False
-        return include_bots or not (name.endswith('[bot]') or name in bots)
+        return is_eligible(name, include_bots=include_bots, bots=bots)
 
     def window(dt):
         return dt is not None and (start is None or dt >= start) and (end is None or dt <= end)
@@ -127,14 +104,7 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
         return p, bucket
 
     for issue in issues:
-        # Canonical GitHub repository/number; missing URLs mean one imported repository.
-        url = urlsplit(issue.get('url') or '')
-        parts = url.path.strip('/').split('/')
-        if url.hostname == 'api.github.com' and parts[0] == 'repos': parts = parts[1:]
-        if url.hostname in ('github.com', 'api.github.com') and len(parts) >= 2:
-            issue_id = f"https://github.com/{parts[0].casefold()}/{parts[1].casefold()}/issues/{issue['number']}"
-        else:
-            issue_id = f"{issue.get('url') or 'import'}#{issue['number']}"
+        issue_id = issue_identity(issue)
         if issue_id in seen_issues:
             quality['duplicate_issues_skipped'] += 1
             continue
@@ -146,7 +116,7 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
             quality['issues_without_confirmed_timeline'] += 1
         if issue['state'] == 'closed' and not timestamp(issue.get('closed')):
             closed_without_date.add(issue_id)
-        reporter = _user(issue.get('creator'))
+        reporter = login(issue.get('creator'))
         if reporter is None:
             quality['issues_missing_reporter'] += 1
         if accepted(reporter) and window(created):
@@ -154,7 +124,7 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
             member(reporter)['reported'].add(issue_id)
             bucket['reported'] += 1
         if issue['state'] == 'open':
-            owners = {_user(x) for x in issue.get('assignees', [])} - {None}
+            owners = {login(x) for x in issue.get('assignees', [])} - {None}
             if not owners:
                 unassigned_open.add(issue_id)
             for owner in owners:
@@ -165,24 +135,13 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
                 if created and observed and (observed-created).total_seconds() >= stale_days*86400:
                     p['old_open_assigned'].add(issue_id)
         response_candidates = []
-        seen_events = set()
         discussion_actors = set()
-        for event in issue.get('events', []):
-            event_id = event.get('id')
-            if event_id is not None:
-                # JSON-serializable IDs need not be integers.
-                token = json.dumps(event_id, sort_keys=True)
-                if token in seen_events:
-                    quality['duplicate_events_skipped'] += 1
-                    continue
-                seen_events.add(token)
-            else:
-                quality['events_without_ids'] += 1
+        for event in unique_events(issue.get('events', []), quality):
             kind = event.get('type')
-            if kind not in TRIAGE_EVENTS | COMMENT_EVENTS:
+            if kind not in PARTICIPATION_EVENTS:
                 quality['nonparticipation_events_excluded'] += 1
                 continue
-            dt, actor = timestamp(event.get('date')), _user(event.get('author'))
+            dt, actor = timestamp(event.get('date')), login(event.get('author'))
             if dt is None:
                 quality['participation_events_missing_date'] += 1
                 continue
@@ -238,7 +197,7 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
                                   'last_recorded_activity': p['last_activity'].isoformat() if p['last_activity'] else None},
                      'snapshot_ownership': {'open_issues': len(p['open_assigned']),
                                             'old_open_issues': len(p['old_open_assigned'])},
-                     'first_external_responses': {'issues': len(p['first_responses']), **_distribution(p['response_hours'])},
+                     'first_external_responses': {'issues': len(p['first_responses']), **distribution(p['response_hours'])},
                      'discussion_areas': dict(sorted(p['areas'].items())),
                      'evidence': {k: sorted(p[k]) for k in ('reported', 'commented', 'triaged', 'open_assigned', 'old_open_assigned', 'first_responses')}})
 
@@ -258,7 +217,7 @@ def _analyze_base(issues: list[dict], *, observed_at: str | None = None,
                       'include_bots': include_bots, 'stale_days': stale_days,
                       'ownership_scope': 'current snapshot; not restricted by activity window'},
             'team': {'issues_analyzed': len(seen_issues), 'contributors': len(rows),
-                     'response_cohort': len(response_cohort), 'recorded_external_response': _distribution(response_delays),
+                     'response_cohort': len(response_cohort), 'recorded_external_response': distribution(response_delays),
                      'without_recorded_external_response': len(no_response),
                      'open_without_current_owner': len(unassigned_open),
                      'discussion_concentration': concentration('commented'),
