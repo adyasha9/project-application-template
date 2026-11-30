@@ -5,37 +5,13 @@ history prevents claims about true unanswered issues or first assignments.
 """
 from collections import Counter, defaultdict
 from copy import deepcopy
-import json
 import math
-from statistics import median
-from urllib.parse import urlsplit
 
 from analytics import timestamp
-from contributor_metrics import COMMENT_EVENTS, DEFAULT_BOTS, TRIAGE_EVENTS
-
-
-def _login(value):
-    if not isinstance(value, str) or not value.strip():
-        return None
-    name = value.strip().casefold()
-    return None if name == 'unknown' else name
-
-
-def _identity(issue):
-    url = urlsplit(issue.get('url') or '')
-    parts = url.path.strip('/').split('/')
-    if url.hostname == 'api.github.com' and parts[0] == 'repos':
-        parts = parts[1:]
-    if url.hostname in ('github.com', 'api.github.com') and len(parts) >= 2:
-        return f"https://github.com/{parts[0].casefold()}/{parts[1].casefold()}/issues/{issue['number']}"
-    return f"{issue.get('url') or 'import'}#{issue['number']}"
-
-
-def _distribution(values, unit):
-    ordered = sorted(values)
-    return {'samples': len(ordered),
-            f'median_{unit}': round(median(ordered), 2) if ordered else None,
-            f'p90_{unit}': round(ordered[math.ceil(.9 * len(ordered)) - 1], 2) if ordered else None}
+from contributor_common import (
+    COMMENT_EVENTS, PARTICIPATION_EVENTS, bot_set, distribution, is_eligible,
+    issue_identity, login, unique_events,
+)
 
 
 def enrich_contributor_report(issues, report, *, response_target_hours=24,
@@ -51,10 +27,10 @@ def enrich_contributor_report(issues, report, *, response_target_hours=24,
     scope = result['scope']
     start, end = timestamp(scope['since_inclusive']), timestamp(scope['until_inclusive'])
     observed = timestamp(scope['snapshot_reference'])
-    bots = DEFAULT_BOTS | frozenset(x.strip().casefold() for x in bot_accounts if isinstance(x, str))
+    bots = bot_set(bot_accounts)
 
     def eligible(name):
-        return bool(name) and (scope['include_bots'] or not (name.endswith('[bot]') or name in bots))
+        return is_eligible(name, include_bots=scope['include_bots'], bots=bots)
 
     def in_window(value):
         return value is not None and (start is None or value >= start) and (end is None or value <= end)
@@ -75,25 +51,19 @@ def enrich_contributor_report(issues, report, *, response_target_hours=24,
                 profiles[name]['first_seen'] = when
 
     for issue in issues:
-        key = _identity(issue)
+        key = issue_identity(issue)
         if key in seen_issues:
             continue
         seen_issues.add(key)
-        created, reporter = timestamp(issue.get('created')), _login(issue.get('creator'))
+        created, reporter = timestamp(issue.get('created')), login(issue.get('creator'))
         if created and (end is None or created <= end):
             observe(reporter, created)
-        events, seen_events = [], set()
-        for event in issue.get('events', []):
-            event_id = event.get('id')
-            if event_id is not None:
-                token = json.dumps(event_id, sort_keys=True)
-                if token in seen_events:
-                    continue
-                seen_events.add(token)
+        events = []
+        for event in unique_events(issue.get('events', [])):
             when = timestamp(event.get('date'))
             if when is None or (created and when < created) or (observed and when > observed):
                 continue
-            events.append((when, _login(event.get('author')), event))
+            events.append((when, login(event.get('author')), event))
         responses, assignment_dates = [], []
         commenters, external_commenters = set(), set()
         last_participation = created
@@ -102,7 +72,7 @@ def enrich_contributor_report(issues, report, *, response_target_hours=24,
             if kind == 'assigned' and (end is None or when <= end):
                 assignment_dates.append(when)
                 assignments_without_target += not bool(event.get('assignee'))
-            if kind not in COMMENT_EVENTS | TRIAGE_EVENTS or not eligible(actor):
+            if kind not in PARTICIPATION_EVENTS or not eligible(actor):
                 continue
             if last_participation is None or when > last_participation:
                 last_participation = when
@@ -137,7 +107,7 @@ def enrich_contributor_report(issues, report, *, response_target_hours=24,
                 targets[bucket].append(key)
         if issue['state'] != 'open':
             continue
-        owners = {_login(x) for x in issue.get('assignees', [])} - {None}
+        owners = {login(x) for x in issue.get('assignees', [])} - {None}
         for owner in owners:
             if eligible(owner) and created and observed and observed >= created:
                 profiles[owner]['open_age_days'].append((observed-created).total_seconds()/86400)
@@ -160,7 +130,7 @@ def enrich_contributor_report(issues, report, *, response_target_hours=24,
             'distinct_co_commenters': len(profile['co_commenters']),
             'sole_external_commenter_issues': len(profile['sole_external_commenter_issues']),
             'quiet_open_assignments': len(profile['quiet_open_assignments']),
-            'open_assignment_age': _distribution(profile['open_age_days'], 'days'),
+            'open_assignment_age': distribution(profile['open_age_days'], 'days'),
             'triage_actions': dict(sorted(profile['triage_actions'].items())),
         }
         contributor['evidence'].update({key: sorted(profile[key]) for key in
@@ -169,7 +139,7 @@ def enrich_contributor_report(issues, report, *, response_target_hours=24,
         'response_target': {'target_hours': response_target_hours,
             'cohort': sum(map(len, targets.values())), **{key: len(values) for key, values in targets.items()}},
         'first_observed_assignment': {'creation_cohort': assignment_cohort,
-            **_distribution(assignment_delays, 'hours'),
+            **distribution(assignment_delays, 'hours'),
             'without_observed_assignment': assignment_cohort-len(assignment_delays),
             'observed_assignment_events_missing_target': assignments_without_target},
         'quiet_open_backlog': {'threshold_days': quiet_days, 'issues': len(quiet_open),
