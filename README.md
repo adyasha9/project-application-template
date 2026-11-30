@@ -148,7 +148,7 @@ Shows who participates in Poetry’s issue tracker, how quickly issues receive r
 3. Summarizes monthly participation and how concentrated discussion and current ownership are.
 4. Calculates median and 90th-percentile first external response times and compares observed responses with a configurable review target.
 5. Identifies aging assignments and quiet open issues, including those without a current owner.
-6. Prints an analysis summary and saves contributor metrics to CSV and visualizations to PNG.
+6. Prints an analysis summary, saves contributor metrics to CSV and a static briefing to PNG, and writes an interactive HTML report that opens in your default browser.
 
 Date filters apply to activity; current ownership and quiet-backlog metrics describe the full snapshot. Incomplete timelines limit conclusions, and participation counts do not establish productivity or who fixed an issue.
 
@@ -165,6 +165,24 @@ python run.py --feature 2 \
   --start-date 2022-01-01 \
   --end-date 2023-12-31
 ```
+
+**Output**
+
+| File | Contents |
+|---|---|
+| `contributor_activity.csv` | One row per contributor: activity counts, ownership, response timing, and health metrics |
+| `contributor_activity.png` | Static briefing: KPI cards, a participation line graph (monthly values plus a 3-month average), current ownership, response-target coverage, and the quiet backlog |
+| `contributor_activity.html` | Interactive [Recharts](https://recharts.org) report: zoomable participation and activity-mix line charts with toggleable series, ownership and response-coverage charts, the quiet backlog, and a sortable contributor table. Opens automatically after the run |
+
+Repeated runs never overwrite earlier reports: every output gets the same numeric suffix (`contributor_activity_2.csv`, `_2.png`, `_2.html`). The HTML report loads React and Recharts from a CDN (jsDelivr), so viewing it needs a network connection; the CSV and PNG work offline.
+
+| Option | Effect |
+|---|---|
+| `--output-dir DIR` | Write reports to an existing directory, e.g. `reports/` |
+| `--csv FILE` / `--no-csv` | Rename or disable the CSV |
+| `--png FILE` / `--no-png` | Rename or disable the PNG |
+| `--html FILE` / `--no-html` | Rename or disable the HTML report |
+| `--no-open` | Do not open the HTML report in a browser (also skipped when `CI` is set) |
 
 ### Feature 3: Discussion Trends
 
@@ -240,17 +258,16 @@ Open-issue age is measured at the historical reference. Closed duration runs fro
 
 | Component | Purpose |
 |---|---|
-| `contributor_activity_analysis.py` | Coordinate configuration, data loading, analysis, and report exports |
+| `run.py` | Command-line entry point; `--feature` selects the analysis to run |
+| `contributor_activity_analysis.py` | Feature 2: coordinate configuration, data loading, analysis, and report exports |
+| `contributor_common.py` | Shared contributor primitives: login normalization, issue identity, bot eligibility, event deduplication, distributions |
 | `contributor_metrics.py` | Calculate participation, response timing, monthly activity, and ownership concentration |
 | `contributor_health_metrics.py` | Analyze response-target outcomes, observed assignment delays, quiet backlog, and contributor history |
-| `contributor_activity_exports.py` | Generate the contributor CSV report and PNG charts |
-| `analytics.py` | Normalize issue records and parse timestamps for shared analysis |
-| `data_loader.py`, `model.py`, `config.py` | Load template issue/event objects and provide configuration settings |
-| `reports/` | Store generated CSV and PNG reports when selected as the output directory |
-| `analytics.py` | Normalize data, classify issues, and calculate metrics |
-| `app.py` | Serve the dashboard and API; manage SQLite storage Command-line entry point; `--feature 2` selects Contributor Activity and Backlog Health |
-| `web/` | Dashboard interface, interactions, and styling |
-| `run.py` | Command-line entry point; `--feature` selects the analysis to run |
+| `contributor_activity_exports.py` | Number output files and write the CSV, PNG, and HTML reports |
+| `contributor_export_csv.py`, `contributor_export_png.py`, `contributor_export_html.py` | Render the CSV, the matplotlib PNG briefing, and the Recharts HTML report |
+| `contributor_export_series.py` | Chart-ready monthly series shared by the PNG and HTML renderers |
+| `analytics.py` | Normalize issue records, classify issues, and parse timestamps for shared analysis |
+| `reports/` | Store generated reports when selected as the output directory |
 | `label_resolution_analysis.py` | Label resolution analysis (feature 1) |
 | `discussion_trend_analysis.py` | Discussion trends analysis (feature 3) |
 | `data_loader.py`, `model.py`, `config.py` | Template utilities that load the JSON into `Issue` and `Event` objects and read configuration |
